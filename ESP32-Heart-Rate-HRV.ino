@@ -12,11 +12,14 @@
 #include <Wire.h>
 #include <time.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <math.h>
 #include <ArduinoJson.h>
 
 #include "MAX30105.h"
 #include "heartRate.h"
+#include "GSRSensor.h"
+#include "KeyLedController.h"
 
 // ============ 宏定义 ============
 #define SERIAL_BAUD           115200
@@ -48,15 +51,32 @@
 #define RR_MIN_MS             300
 #define RR_MAX_MS             2000
 #define RR_BUFFER_LEN         64
+#define BPM_AVG_WINDOW        8
+#define RR_JUMP_MAX_MS        220
+#define GSR_ANALOG_PIN        34
+#define GSR_SAMPLE_COUNT      10
+#define GSR_BUTTON_PIN        4
+#define GSR_LED_PIN           2
+#define GSR_SAMPLE_INTERVAL_MS 100
+#define GSR_CAL_DURATION_MS   30000
+#define GSR_CAL_WARMUP_MS     5000
+#define GSR_CAL_TAIL_SAMPLES  120
+#define GSR_MIN_VALID_ADC     50
+#define GSR_MIN_CAL_SAMPLES   30
+#define BUTTON_DEBOUNCE_MS    50
 
 // ============ 全局变量 ============
 MAX30105 particleSensor;
+GSRSensor gsrSensor(GSR_ANALOG_PIN, GSR_SAMPLE_COUNT);
+KeyLedController keyLed(GSR_BUTTON_PIN, GSR_LED_PIN, BUTTON_DEBOUNCE_MS);
 
 long lastBeat = 0;
 float beatsPerMinute = 0;
 int beatAvg = 0;
-byte rates[4];
+float rates[BPM_AVG_WINDOW];
 byte rateSpot = 0;
+byte rateCount = 0;  // Number of valid BPM samples collected (max BPM_AVG_WINDOW)
+float beatAvgFloat = 0.0f;
 
 // RR 间期缓冲，用于 RMSSD（HRV，单位 ms）
 uint16_t rrBuf[RR_BUFFER_LEN];
@@ -67,6 +87,17 @@ unsigned long lastWifiAttemptMs = 0;
 unsigned long lastNtpAttemptMs = 0;
 bool ntpSynced = false;
 int currentHrv = 0;  // Recalculated every second when enough RR samples are available
+int currentGsr = 0;
+int gsrBaseline = 0;
+int gsrDelta = 0;
+
+enum GSRState { GSR_IDLE, GSR_CALIBRATING, GSR_RUNNING };
+GSRState gsrState = GSR_IDLE;
+unsigned long calibrationStartTime = 0;
+unsigned long lastGsrSampleMs = 0;
+int gsrCalSamples[GSR_CAL_TAIL_SAMPLES];
+int gsrCalCount = 0;
+bool isCalibrated = false;
 
 // ============ 功能函数声明 ============
 bool connectWiFiBlocking();
@@ -77,7 +108,12 @@ void formatIso8601Local(char *buf, size_t len);
 int computeHrvRmssdMs();
 void pushRrInterval(long deltaMs);
 bool postHealthJson(int heartRate, int hrv);
-void processHeartSensor();
+void processHeartSensor(long irValue);
+void checkCalibrationButton();
+void handleGSR();
+int readGSRAverage();
+int calculateMedian(int *arr, int len);
+const char *getGsrStatus();
 
 // ============ setup ============
 void setup() {
@@ -85,6 +121,8 @@ void setup() {
   delay(200);
   Serial.println();
   Serial.println(F("--- ESP32 HR/HRV upload ---"));
+  Serial.printf("GSR sensor init on GPIO %d\n", GSR_ANALOG_PIN);
+  Serial.printf("GSR button GPIO %d, LED GPIO %d\n", GSR_BUTTON_PIN, GSR_LED_PIN);
 
   Wire.begin(I2C_SDA, I2C_SCL);
 
@@ -98,6 +136,8 @@ void setup() {
   particleSensor.setup();
   particleSensor.setPulseAmplitudeRed(0x0A);
   particleSensor.setPulseAmplitudeGreen(0);
+  gsrSensor.begin();
+  keyLed.begin();
 
   if (!connectWiFiBlocking()) {
     Serial.println(F("[INFO] WiFi failed first time, will retry in loop"));
@@ -134,14 +174,24 @@ void loop() {
     }
   }
 
-  processHeartSensor();
+  long irValue = particleSensor.getIR();
+  gsrSensor.update();
+  currentGsr = gsrSensor.getAverage();
+  keyLed.update();
+  checkCalibrationButton();
+  handleGSR();
+  processHeartSensor(irValue);
 
   // Recalculate HRV every second using accumulated RR intervals
   unsigned long now = millis();
   if (now - lastHrvCalc >= 1000) {
     lastHrvCalc = now;
     if (rrCount >= 8) {
-      currentHrv = computeHrvRmssdMs();
+      int hrvNew = computeHrvRmssdMs();
+      // Filter out invalid zero values: keep previous valid HRV
+      if (hrvNew > 0) {
+        currentHrv = hrvNew;
+      }
     }
   }
 
@@ -151,8 +201,7 @@ void loop() {
   }
 
   if (now - lastUploadMs >= UPLOAD_INTERVAL_MS) {
-    long irValue = particleSensor.getIR();
-    bool hasValidData = (irValue > IR_FINGER_THRESHOLD) && (beatAvg > 0);
+    bool hasValidData = (irValue > IR_FINGER_THRESHOLD) && (beatAvg > 0) && (currentHrv > 0);
 
     if (hasValidData) {
       lastUploadMs = now;
@@ -255,6 +304,16 @@ void pushRrInterval(long deltaMs) {
   if (deltaMs < RR_MIN_MS || deltaMs > RR_MAX_MS) {
     return;
   }
+
+  // Reject sudden RR jumps caused by motion/noise spikes.
+  if (rrCount > 0) {
+    uint16_t prev = rrBuf[rrCount - 1];
+    long jump = labs(deltaMs - (long)prev);
+    if (jump > RR_JUMP_MAX_MS) {
+      return;
+    }
+  }
+
   uint16_t v = (uint16_t)deltaMs;
   if (rrCount < RR_BUFFER_LEN) {
     rrBuf[rrCount++] = v;
@@ -286,9 +345,7 @@ int computeHrvRmssdMs() {
   return rmssd;
 }
 
-void processHeartSensor() {
-  long irValue = particleSensor.getIR();
-
+void processHeartSensor(long irValue) {
   if (checkForBeat(irValue)) {
     long delta = millis() - lastBeat;
     lastBeat = millis();
@@ -298,14 +355,20 @@ void processHeartSensor() {
     if (beatsPerMinute < 255.0f && beatsPerMinute > 20.0f) {
       pushRrInterval(delta);
 
-      rates[rateSpot++] = (byte)beatsPerMinute;
-      rateSpot %= 4;
-
-      beatAvg = 0;
-      for (byte x = 0; x < 4; x++) {
-        beatAvg += rates[x];
+      rates[rateSpot++] = beatsPerMinute;
+      rateSpot %= BPM_AVG_WINDOW;
+      if (rateCount < BPM_AVG_WINDOW) {
+        rateCount++;
       }
-      beatAvg /= 4;
+
+      beatAvgFloat = 0.0f;
+      for (byte x = 0; x < rateCount; x++) {
+        beatAvgFloat += rates[x];
+      }
+      if (rateCount > 0) {
+        beatAvgFloat /= rateCount;
+        beatAvg = (int)lroundf(beatAvgFloat);
+      }
     }
   }
 
@@ -313,11 +376,121 @@ void processHeartSensor() {
     Serial.print(F("BPM: "));
     Serial.print(beatsPerMinute);
     Serial.print(F(" | Avg BPM: "));
-    Serial.print(beatAvg);
+    Serial.print(beatAvgFloat, 1);
     Serial.print(F(" | HRV: "));
     Serial.print(currentHrv);
-    Serial.println(F(" ms"));
+    Serial.print(F(" ms"));
+    Serial.print(F(" | GSR Delta: "));
+    Serial.print(gsrDelta);
+    Serial.print(F(" | GSR ADC: "));
+    Serial.print(currentGsr);
+    Serial.print(F(" | Baseline: "));
+    Serial.print(gsrBaseline);
+    Serial.print(F(" | Status: "));
+    Serial.println(getGsrStatus());
   }
+}
+
+void checkCalibrationButton() {
+  if (!keyLed.wasPressed()) {
+    return;
+  }
+
+  unsigned long now = millis();
+  gsrState = GSR_CALIBRATING;
+  calibrationStartTime = now;
+  lastGsrSampleMs = 0;
+  gsrCalCount = 0;
+  gsrDelta = 0;
+  gsrBaseline = 0;
+  keyLed.setLed(true);
+  Serial.println(F("[GSR] Calibration started (warmup + stable tail median)"));
+}
+
+void handleGSR() {
+  unsigned long now = millis();
+  if (now - lastGsrSampleMs < GSR_SAMPLE_INTERVAL_MS) {
+    return;
+  }
+  lastGsrSampleMs = now;
+
+  int gsrValue = readGSRAverage();
+
+  if (gsrState == GSR_CALIBRATING) {
+    unsigned long elapsed = now - calibrationStartTime;
+
+    // Drop startup instability: only keep post-warmup valid ADC samples.
+    if (elapsed >= GSR_CAL_WARMUP_MS && gsrValue >= GSR_MIN_VALID_ADC) {
+      if (gsrCalCount < GSR_CAL_TAIL_SAMPLES) {
+        gsrCalSamples[gsrCalCount++] = gsrValue;
+      } else {
+        // Keep only the latest stable tail window.
+        for (int i = 1; i < GSR_CAL_TAIL_SAMPLES; i++) {
+          gsrCalSamples[i - 1] = gsrCalSamples[i];
+        }
+        gsrCalSamples[GSR_CAL_TAIL_SAMPLES - 1] = gsrValue;
+      }
+    }
+
+    bool timeoutReached = (now - calibrationStartTime >= GSR_CAL_DURATION_MS);
+    if (timeoutReached) {
+      if (gsrCalCount >= GSR_MIN_CAL_SAMPLES) {
+        gsrBaseline = calculateMedian(gsrCalSamples, gsrCalCount);
+        isCalibrated = true;
+        gsrState = GSR_RUNNING;
+        Serial.printf("[GSR] Calibration done, baseline=%d, validSamples=%d\n", gsrBaseline, gsrCalCount);
+      } else {
+        gsrBaseline = 0;
+        isCalibrated = false;
+        gsrState = GSR_IDLE;
+        Serial.printf("[GSR] Calibration failed, validSamples=%d (need >= %d)\n",
+                      gsrCalCount, GSR_MIN_CAL_SAMPLES);
+      }
+      gsrDelta = 0;
+      keyLed.setLed(false);
+    }
+    return;
+  }
+
+  if (isCalibrated && gsrBaseline > 0) {
+    gsrDelta = gsrValue - gsrBaseline;
+    gsrState = GSR_RUNNING;
+  } else {
+    gsrDelta = 0;
+    gsrState = GSR_IDLE;
+  }
+}
+
+int readGSRAverage() {
+  return currentGsr;
+}
+
+int calculateMedian(int *arr, int len) {
+  for (int i = 1; i < len; i++) {
+    int key = arr[i];
+    int j = i - 1;
+    while (j >= 0 && arr[j] > key) {
+      arr[j + 1] = arr[j];
+      j--;
+    }
+    arr[j + 1] = key;
+  }
+
+  if ((len & 1) == 1) {
+    return arr[len / 2];
+  }
+  int mid = len / 2;
+  return (arr[mid - 1] + arr[mid]) / 2;
+}
+
+const char *getGsrStatus() {
+  if (gsrState == GSR_CALIBRATING) {
+    return "Calibrating";
+  }
+  if (isCalibrated) {
+    return "Calibrated";
+  }
+  return "NotCalibrated";
 }
 
 bool postHealthJson(int heartRate, int hrv) {
@@ -327,13 +500,17 @@ bool postHealthJson(int heartRate, int hrv) {
   char ts[32];
   formatIso8601Local(ts, sizeof(ts));
 
-  StaticJsonDocument<256> doc;
+  StaticJsonDocument<512> doc;
   doc["device_id"] = DEVICE_ID;
   doc["timestamp"] = ts;
   doc["heart_rate"] = heartRate;
   doc["hrv"] = hrv;
+  doc["gsr_delta"] = gsrDelta;
+  doc["gsr_baseline"] = gsrBaseline;
+  doc["is_calibrated"] = isCalibrated;
+  doc["gsr_adc"] = currentGsr;
 
-  char payload[256];
+  char payload[512];
   size_t n = serializeJson(doc, payload, sizeof(payload));
   if (n == 0 || n >= sizeof(payload)) {
     Serial.println(F("[HTTP] JSON serialize failed or buffer too small"));
