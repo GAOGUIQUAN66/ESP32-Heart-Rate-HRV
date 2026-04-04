@@ -35,7 +35,7 @@
 
 #define DEVICE_ID             "another_me"
 
-#define UPLOAD_INTERVAL_MS    5000
+#define UPLOAD_INTERVAL_MS    30000
 #define HTTP_TIMEOUT_MS       5000
 #define WIFI_RETRY_MS         3000
 #define NTP_GMT_OFFSET_SEC    (8 * 3600)
@@ -47,7 +47,7 @@
 #define IR_FINGER_THRESHOLD   50000
 #define RR_MIN_MS             300
 #define RR_MAX_MS             2000
-#define RR_BUFFER_LEN         16
+#define RR_BUFFER_LEN         64
 
 // ============ 全局变量 ============
 MAX30105 particleSensor;
@@ -66,6 +66,7 @@ unsigned long lastUploadMs = 0;
 unsigned long lastWifiAttemptMs = 0;
 unsigned long lastNtpAttemptMs = 0;
 bool ntpSynced = false;
+int currentHrv = 0;  // Recalculated every second when enough RR samples are available
 
 // ============ 功能函数声明 ============
 bool connectWiFiBlocking();
@@ -112,11 +113,13 @@ void setup() {
   }
 
   lastUploadMs = millis();
-  Serial.println(F("Loop: sample + upload every 5 s"));
+  Serial.println(F("Loop: sample + realtime HRV calc + upload every 30 s"));
 }
 
 // ============ loop ============
 void loop() {
+  static unsigned long lastHrvCalc = 0;
+
   ensureWiFi();
   checkWifiJustConnected();
 
@@ -133,27 +136,30 @@ void loop() {
 
   processHeartSensor();
 
+  // Recalculate HRV every second using accumulated RR intervals
+  unsigned long now = millis();
+  if (now - lastHrvCalc >= 1000) {
+    lastHrvCalc = now;
+    if (rrCount >= 8) {
+      currentHrv = computeHrvRmssdMs();
+    }
+  }
+
   if (WiFi.status() != WL_CONNECTED) {
     delay(10);
     return;
   }
 
-  unsigned long now = millis();
-  if (now - lastUploadMs < UPLOAD_INTERVAL_MS) {
-    delay(10);
-    return;
-  }
-  lastUploadMs = now;
+  if (now - lastUploadMs >= UPLOAD_INTERVAL_MS) {
+    long irValue = particleSensor.getIR();
+    bool hasValidData = (irValue > IR_FINGER_THRESHOLD) && (beatAvg > 0);
 
-  long irValue = particleSensor.getIR();
-  int hr = 0;
-  if (irValue > IR_FINGER_THRESHOLD && beatAvg > 0) {
-    hr = beatAvg;
-  }
-  int hrv = computeHrvRmssdMs();
-
-  if (!postHealthJson(hr, hrv)) {
-    // errors logged inside postHealthJson
+    if (hasValidData) {
+      lastUploadMs = now;
+      if (!postHealthJson(beatAvg, currentHrv)) {
+        // errors logged inside postHealthJson
+      }
+    }
   }
 
   delay(10);
@@ -304,13 +310,12 @@ void processHeartSensor() {
   }
 
   if (irValue > IR_FINGER_THRESHOLD) {
-    int hrvDbg = computeHrvRmssdMs();
     Serial.print(F("BPM: "));
     Serial.print(beatsPerMinute);
     Serial.print(F(" | Avg BPM: "));
     Serial.print(beatAvg);
-    Serial.print(F(" | HRV (RMSSD): "));
-    Serial.print(hrvDbg);
+    Serial.print(F(" | HRV: "));
+    Serial.print(currentHrv);
     Serial.println(F(" ms"));
   }
 }
