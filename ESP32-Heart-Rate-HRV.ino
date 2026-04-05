@@ -15,6 +15,12 @@
 #include <stdlib.h>
 #include <math.h>
 #include <ArduinoJson.h>
+#include <esp_adc_cal.h>
+#include <driver/adc.h>
+
+#if !defined(ADC_ATTEN_DB_11) && defined(ADC_ATTEN_11db)
+#define ADC_ATTEN_DB_11 ADC_ATTEN_11db
+#endif
 
 #include "MAX30105.h"
 #include "heartRate.h"
@@ -38,7 +44,15 @@
 
 #define DEVICE_ID             "another_me"
 
-#define UPLOAD_INTERVAL_MS    30000
+#define UPLOAD_INTERVAL_MS    3000
+#define HR_MIN_BPM            40
+#define HR_MAX_BPM            200
+#define HRV_MIN_MS            5
+#define HRV_MAX_MS            400
+#define GSR_REPORT_SCALE      10.0f
+#define GSR_COND_MIN_US       1.0f
+#define GSR_COND_MAX_US       100.0f
+#define GSR_SCR_ABS_MAX_US    100.0f
 #define HTTP_TIMEOUT_MS       5000
 #define WIFI_RETRY_MS         3000
 #define NTP_GMT_OFFSET_SEC    (8 * 3600)
@@ -57,13 +71,25 @@
 #define GSR_SAMPLE_COUNT      10
 #define GSR_BUTTON_PIN        4
 #define GSR_LED_PIN           2
-#define GSR_SAMPLE_INTERVAL_MS 100
-#define GSR_CAL_DURATION_MS   30000
-#define GSR_CAL_WARMUP_MS     5000
-#define GSR_CAL_TAIL_SAMPLES  120
-#define GSR_MIN_VALID_ADC     50
-#define GSR_MIN_CAL_SAMPLES   30
 #define BUTTON_DEBOUNCE_MS    50
+#define GSR_SAMPLE_INTERVAL_MS 50
+#define GSR_CALC_INTERVAL_MS  1000
+#define GSR_SCL_EMA_TAU_SEC   30.0f
+#define GSR_CAL_SCL_MS        20000
+#define GSR_CAL_MIN_VALID_POINTS 8
+#define GSR_READY_MIN_US      0.30f
+#define GSR_READY_STREAK_NEED 3
+#define R_PULLDOWN            100000.0f
+#define GSR_SUPPLY_VOLTAGE    5.0f
+#define GSR_VCC_SENSE         GSR_SUPPLY_VOLTAGE
+#define GSR_VCC_ADC           3.3f
+#define OPAMP_GAIN            2.0f
+// Effective analog path scale from front-end output to ADC pin.
+// Keep 1.0f if no extra divider/attenuator exists before GPIO34.
+#define GSR_FRONTEND_SCALE    1.0f
+#define GSR_EFFECTIVE_GAIN    (OPAMP_GAIN * GSR_FRONTEND_SCALE)
+#define GSR_ADC_V_MIN         0.01f
+#define GSR_VOUT_MAX_FRAC     0.98f
 
 // ============ 全局变量 ============
 MAX30105 particleSensor;
@@ -88,16 +114,24 @@ unsigned long lastNtpAttemptMs = 0;
 bool ntpSynced = false;
 int currentHrv = 0;  // Recalculated every second when enough RR samples are available
 int currentGsr = 0;
-int gsrBaseline = 0;
-int gsrDelta = 0;
-
-enum GSRState { GSR_IDLE, GSR_CALIBRATING, GSR_RUNNING };
-GSRState gsrState = GSR_IDLE;
-unsigned long calibrationStartTime = 0;
 unsigned long lastGsrSampleMs = 0;
-int gsrCalSamples[GSR_CAL_TAIL_SAMPLES];
-int gsrCalCount = 0;
-bool isCalibrated = false;
+unsigned long lastGsrCalcMs = 0;
+float gsrConductance = 0.0f;
+float gsrScl = 0.0f;
+float gsrScr = 0.0f;
+bool gsrSclReady = false;
+esp_adc_cal_characteristics_t gsrAdcChars;
+uint8_t gsrReadyStreak = 0;
+uint16_t gsrCalValidPoints = 0;
+unsigned long gsrCalStageStartMs = 0;
+
+enum GSRCalState {
+  GSR_WAIT_START = 0,
+  GSR_WAIT_SIGNAL,
+  GSR_BUILD_SCL,
+  GSR_RUNNING
+};
+GSRCalState gsrCalState = GSR_WAIT_START;
 
 // ============ 功能函数声明 ============
 bool connectWiFiBlocking();
@@ -107,13 +141,12 @@ bool syncNtpTime();
 void formatIso8601Local(char *buf, size_t len);
 int computeHrvRmssdMs();
 void pushRrInterval(long deltaMs);
-bool postHealthJson(int heartRate, int hrv);
+void postHealthJson(int heartRate, int hrv, float scl, float scr);
 void processHeartSensor(long irValue);
+void handleGSRSignal();
 void checkCalibrationButton();
-void handleGSR();
-int readGSRAverage();
-int calculateMedian(int *arr, int len);
-const char *getGsrStatus();
+static bool isFiniteF(float x);
+static bool isHealthDataValid(long irValue, int hr, int hrv, float scl, float scr);
 
 // ============ setup ============
 void setup() {
@@ -122,7 +155,6 @@ void setup() {
   Serial.println();
   Serial.println(F("--- ESP32 HR/HRV upload ---"));
   Serial.printf("GSR sensor init on GPIO %d\n", GSR_ANALOG_PIN);
-  Serial.printf("GSR button GPIO %d, LED GPIO %d\n", GSR_BUTTON_PIN, GSR_LED_PIN);
 
   Wire.begin(I2C_SDA, I2C_SCL);
 
@@ -138,6 +170,9 @@ void setup() {
   particleSensor.setPulseAmplitudeGreen(0);
   gsrSensor.begin();
   keyLed.begin();
+  keyLed.setLed(false);
+  analogSetPinAttenuation(GSR_ANALOG_PIN, ADC_11db);
+  esp_adc_cal_characterize(ADC_UNIT_1, ADC_ATTEN_DB_11, ADC_WIDTH_BIT_12, 1100, &gsrAdcChars);
 
   if (!connectWiFiBlocking()) {
     Serial.println(F("[INFO] WiFi failed first time, will retry in loop"));
@@ -153,7 +188,8 @@ void setup() {
   }
 
   lastUploadMs = millis();
-  Serial.println(F("Loop: sample + realtime HRV calc + upload every 30 s"));
+  Serial.println(F("[GSR] Press button to start calibration."));
+  Serial.println(F("Loop: upload every 3 s when HR/HRV/GSR all valid"));
 }
 
 // ============ loop ============
@@ -179,7 +215,7 @@ void loop() {
   currentGsr = gsrSensor.getAverage();
   keyLed.update();
   checkCalibrationButton();
-  handleGSR();
+  handleGSRSignal();
   processHeartSensor(irValue);
 
   // Recalculate HRV every second using accumulated RR intervals
@@ -201,13 +237,13 @@ void loop() {
   }
 
   if (now - lastUploadMs >= UPLOAD_INTERVAL_MS) {
-    bool hasValidData = (irValue > IR_FINGER_THRESHOLD) && (beatAvg > 0) && (currentHrv > 0);
-
-    if (hasValidData) {
-      lastUploadMs = now;
-      if (!postHealthJson(beatAvg, currentHrv)) {
-        // errors logged inside postHealthJson
-      }
+    lastUploadMs = now;
+    float sclReport = gsrScl * GSR_REPORT_SCALE;
+    float scrReport = gsrScr * GSR_REPORT_SCALE;
+    if (isHealthDataValid(irValue, beatAvg, currentHrv, sclReport, scrReport)) {
+      Serial.printf("上传 -> 心率:%d HRV:%d SCL:%.2f SCR:%.2f\n",
+                    beatAvg, currentHrv, sclReport, scrReport);
+      postHealthJson(beatAvg, currentHrv, sclReport, scrReport);
     }
   }
 
@@ -380,120 +416,159 @@ void processHeartSensor(long irValue) {
     Serial.print(F(" | HRV: "));
     Serial.print(currentHrv);
     Serial.print(F(" ms"));
-    Serial.print(F(" | GSR Delta: "));
-    Serial.print(gsrDelta);
-    Serial.print(F(" | GSR ADC: "));
-    Serial.print(currentGsr);
-    Serial.print(F(" | Baseline: "));
-    Serial.print(gsrBaseline);
-    Serial.print(F(" | Status: "));
-    Serial.println(getGsrStatus());
+    Serial.print(F(" | GSR: "));
+    Serial.print(gsrConductance * GSR_REPORT_SCALE, 2);
+    Serial.print(F(" | SCL: "));
+    Serial.print(gsrScl * GSR_REPORT_SCALE, 2);
+    Serial.print(F(" | SCR: "));
+    Serial.println(gsrScr * GSR_REPORT_SCALE, 2);
   }
+}
+
+static bool isFiniteF(float x) {
+  return !isnan(x) && !isinf(x);
+}
+
+static bool isHealthDataValid(long irValue, int hr, int hrv, float scl, float scr) {
+  if (irValue <= IR_FINGER_THRESHOLD) {
+    return false;
+  }
+  if (hr <= 0 || hr < HR_MIN_BPM || hr > HR_MAX_BPM) {
+    return false;
+  }
+  if (hrv <= 0 || hrv < HRV_MIN_MS || hrv > HRV_MAX_MS) {
+    return false;
+  }
+  if (!isFiniteF(scl) || !isFiniteF(scr)) {
+    return false;
+  }
+  if (scl < GSR_COND_MIN_US || scl > GSR_COND_MAX_US) {
+    return false;
+  }
+  if (fabsf(scr) > GSR_SCR_ABS_MAX_US) {
+    return false;
+  }
+  if (gsrCalState != GSR_RUNNING) {
+    return false;
+  }
+  if (!gsrSclReady) {
+    return false;
+  }
+  return true;
 }
 
 void checkCalibrationButton() {
   if (!keyLed.wasPressed()) {
     return;
   }
-
-  unsigned long now = millis();
-  gsrState = GSR_CALIBRATING;
-  calibrationStartTime = now;
-  lastGsrSampleMs = 0;
-  gsrCalCount = 0;
-  gsrDelta = 0;
-  gsrBaseline = 0;
+  gsrCalState = GSR_WAIT_SIGNAL;
+  gsrScl = 0.0f;
+  gsrScr = 0.0f;
+  gsrSclReady = false;
+  gsrReadyStreak = 0;
+  gsrCalValidPoints = 0;
+  gsrCalStageStartMs = millis();
   keyLed.setLed(true);
-  Serial.println(F("[GSR] Calibration started (warmup + stable tail median)"));
+  Serial.println(F("[GSR] Calibration started. Please relax and keep stable contact."));
 }
 
-void handleGSR() {
+void handleGSRSignal() {
   unsigned long now = millis();
   if (now - lastGsrSampleMs < GSR_SAMPLE_INTERVAL_MS) {
     return;
   }
   lastGsrSampleMs = now;
 
-  int gsrValue = readGSRAverage();
-
-  if (gsrState == GSR_CALIBRATING) {
-    unsigned long elapsed = now - calibrationStartTime;
-
-    // Drop startup instability: only keep post-warmup valid ADC samples.
-    if (elapsed >= GSR_CAL_WARMUP_MS && gsrValue >= GSR_MIN_VALID_ADC) {
-      if (gsrCalCount < GSR_CAL_TAIL_SAMPLES) {
-        gsrCalSamples[gsrCalCount++] = gsrValue;
-      } else {
-        // Keep only the latest stable tail window.
-        for (int i = 1; i < GSR_CAL_TAIL_SAMPLES; i++) {
-          gsrCalSamples[i - 1] = gsrCalSamples[i];
-        }
-        gsrCalSamples[GSR_CAL_TAIL_SAMPLES - 1] = gsrValue;
-      }
-    }
-
-    bool timeoutReached = (now - calibrationStartTime >= GSR_CAL_DURATION_MS);
-    if (timeoutReached) {
-      if (gsrCalCount >= GSR_MIN_CAL_SAMPLES) {
-        gsrBaseline = calculateMedian(gsrCalSamples, gsrCalCount);
-        isCalibrated = true;
-        gsrState = GSR_RUNNING;
-        Serial.printf("[GSR] Calibration done, baseline=%d, validSamples=%d\n", gsrBaseline, gsrCalCount);
-      } else {
-        gsrBaseline = 0;
-        isCalibrated = false;
-        gsrState = GSR_IDLE;
-        Serial.printf("[GSR] Calibration failed, validSamples=%d (need >= %d)\n",
-                      gsrCalCount, GSR_MIN_CAL_SAMPLES);
-      }
-      gsrDelta = 0;
-      keyLed.setLed(false);
-    }
-    return;
-  }
-
-  if (isCalibrated && gsrBaseline > 0) {
-    gsrDelta = gsrValue - gsrBaseline;
-    gsrState = GSR_RUNNING;
+  uint32_t adcRaw = (uint32_t)currentGsr;
+  uint32_t voltageMv = esp_adc_cal_raw_to_voltage(adcRaw, &gsrAdcChars);
+  float vOut = (float)voltageMv / 1000.0f;
+  float vOutLimit = fminf(GSR_EFFECTIVE_GAIN * GSR_VCC_SENSE, GSR_VCC_ADC);
+  float vOutMax = vOutLimit * GSR_VOUT_MAX_FRAC;
+  float rSkin = 0.0f;
+  if (vOut < GSR_ADC_V_MIN || vOut >= vOutMax) {
+    gsrConductance = 0.0f;
   } else {
-    gsrDelta = 0;
-    gsrState = GSR_IDLE;
-  }
-}
-
-int readGSRAverage() {
-  return currentGsr;
-}
-
-int calculateMedian(int *arr, int len) {
-  for (int i = 1; i < len; i++) {
-    int key = arr[i];
-    int j = i - 1;
-    while (j >= 0 && arr[j] > key) {
-      arr[j + 1] = arr[j];
-      j--;
+    float denom = (GSR_EFFECTIVE_GAIN * GSR_VCC_SENSE - vOut);
+    if (denom <= 0.001f) {
+      gsrConductance = 0.0f;
+    } else {
+      rSkin = R_PULLDOWN * denom / vOut;
+      gsrConductance = 1000000.0f / rSkin;
+      if (gsrConductance > GSR_COND_MAX_US) {
+        gsrConductance = GSR_COND_MAX_US;
+      }
     }
-    arr[j + 1] = key;
   }
 
-  if ((len & 1) == 1) {
-    return arr[len / 2];
+  if (now - lastGsrCalcMs >= GSR_CALC_INTERVAL_MS) {
+    lastGsrCalcMs = now;
+    float dtSec = (float)GSR_CALC_INTERVAL_MS / 1000.0f;
+    float alpha = 1.0f - expf(-dtSec / GSR_SCL_EMA_TAU_SEC);
+
+    if (gsrCalState == GSR_WAIT_SIGNAL) {
+      if (gsrConductance >= GSR_READY_MIN_US) {
+        if (gsrReadyStreak < 255) {
+          gsrReadyStreak++;
+        }
+      } else {
+        gsrReadyStreak = 0;
+      }
+      if (gsrReadyStreak >= GSR_READY_STREAK_NEED) {
+        gsrCalState = GSR_BUILD_SCL;
+        gsrCalStageStartMs = now;
+        gsrScl = gsrConductance;
+        gsrSclReady = true;
+        gsrCalValidPoints = 1;
+        Serial.println(F("[GSR] Signal ready. Building SCL baseline..."));
+      }
+      gsrScr = 0.0f;
+    } else if (gsrCalState == GSR_BUILD_SCL) {
+      // Filter out zero/invalid samples during calibration.
+      if (gsrConductance > 0.0f) {
+        if (!gsrSclReady) {
+          gsrScl = gsrConductance;
+          gsrSclReady = true;
+        } else {
+          gsrScl += alpha * (gsrConductance - gsrScl);
+        }
+        if (gsrCalValidPoints < 65535) {
+          gsrCalValidPoints++;
+        }
+      }
+      gsrScr = 0.0f;
+      if ((now - gsrCalStageStartMs >= GSR_CAL_SCL_MS) &&
+          (gsrCalValidPoints >= GSR_CAL_MIN_VALID_POINTS)) {
+        gsrCalState = GSR_RUNNING;
+        keyLed.setLed(false);
+        Serial.printf("[GSR] Calibration done. SCL baseline locked: %.2f uS (valid=%u)\n",
+                      gsrScl, gsrCalValidPoints);
+      }
+    } else if (gsrCalState == GSR_RUNNING) {
+      // After calibration, keep baseline fixed and only track SCR differences.
+      gsrScr = gsrConductance - gsrScl;
+    } else {
+      gsrScr = 0.0f;
+    }
+
+    const char *stateText = "WAIT_START";
+    if (gsrCalState == GSR_WAIT_SIGNAL) {
+      stateText = "WAIT_SIGNAL";
+    } else if (gsrCalState == GSR_BUILD_SCL) {
+      stateText = "BUILD_SCL";
+    } else if (gsrCalState == GSR_RUNNING) {
+      stateText = "RUNNING";
+    }
+    if (gsrConductance > 0.0f) {
+      Serial.printf("GSR[%s] | ADC12:%lu | Vout:%.3fV | Rskin:%.1fk | GSR:%.2fuS | SCL:%.2f | SCR:%.2f\n",
+                    stateText, (unsigned long)adcRaw, vOut, rSkin / 1000.0f,
+                    gsrConductance * GSR_REPORT_SCALE,
+                    gsrScl * GSR_REPORT_SCALE,
+                    gsrScr * GSR_REPORT_SCALE);
+    }
   }
-  int mid = len / 2;
-  return (arr[mid - 1] + arr[mid]) / 2;
 }
 
-const char *getGsrStatus() {
-  if (gsrState == GSR_CALIBRATING) {
-    return "Calibrating";
-  }
-  if (isCalibrated) {
-    return "Calibrated";
-  }
-  return "NotCalibrated";
-}
-
-bool postHealthJson(int heartRate, int hrv) {
+void postHealthJson(int heartRate, int hrv, float scl, float scr) {
   char url[96];
   snprintf(url, sizeof(url), "http://%s:%d%s", SERVER_HOST, SERVER_PORT, HEALTH_PATH);
 
@@ -505,16 +580,14 @@ bool postHealthJson(int heartRate, int hrv) {
   doc["timestamp"] = ts;
   doc["heart_rate"] = heartRate;
   doc["hrv"] = hrv;
-  doc["gsr_delta"] = gsrDelta;
-  doc["gsr_baseline"] = gsrBaseline;
-  doc["is_calibrated"] = isCalibrated;
-  doc["gsr_adc"] = currentGsr;
+  doc["scl"] = scl;
+  doc["scr"] = scr;
 
   char payload[512];
   size_t n = serializeJson(doc, payload, sizeof(payload));
   if (n == 0 || n >= sizeof(payload)) {
     Serial.println(F("[HTTP] JSON serialize failed or buffer too small"));
-    return false;
+    return;
   }
 
   HTTPClient http;
@@ -523,7 +596,7 @@ bool postHealthJson(int heartRate, int hrv) {
 
   if (!http.begin(url)) {
     Serial.println(F("[HTTP] begin failed (invalid URL?)"));
-    return false;
+    return;
   }
 
   http.addHeader("Content-Type", "application/json");
@@ -539,5 +612,4 @@ bool postHealthJson(int heartRate, int hrv) {
   }
 
   http.end();
-  return code >= 200 && code < 300;
 }
