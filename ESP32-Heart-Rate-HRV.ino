@@ -44,7 +44,7 @@
 
 #define DEVICE_ID             "another_me"
 
-#define UPLOAD_INTERVAL_MS    3000
+#define UPLOAD_INTERVAL_MS    1000
 #define HR_MIN_BPM            40
 #define HR_MAX_BPM            200
 #define HRV_MIN_MS            5
@@ -65,6 +65,7 @@
 #define RR_MIN_MS             300
 #define RR_MAX_MS             2000
 #define RR_BUFFER_LEN         64
+#define HRV_RECENT_RR_COUNT   4
 #define BPM_AVG_WINDOW        8
 #define RR_JUMP_MAX_MS        220
 #define GSR_ANALOG_PIN        34
@@ -222,7 +223,7 @@ void loop() {
   unsigned long now = millis();
   if (now - lastHrvCalc >= 1000) {
     lastHrvCalc = now;
-    if (rrCount >= 8) {
+    if (rrCount >= 3) {
       int hrvNew = computeHrvRmssdMs();
       // Filter out invalid zero values: keep previous valid HRV
       if (hrvNew > 0) {
@@ -365,12 +366,18 @@ int computeHrvRmssdMs() {
   if (rrCount < 3) {
     return 0;
   }
+  uint8_t recentCount = (rrCount < HRV_RECENT_RR_COUNT) ? rrCount : HRV_RECENT_RR_COUNT;
+  if (recentCount < 3) {
+    return 0;
+  }
+  uint8_t start = rrCount - recentCount;
   double sumSq = 0.0;
-  for (uint8_t i = 1; i < rrCount; i++) {
+  for (uint8_t i = start + 1; i < rrCount; i++) {
     long d = (long)rrBuf[i] - (long)rrBuf[i - 1];
     sumSq += (double)d * (double)d;
   }
-  double meanSq = sumSq / (double)(rrCount - 1);
+  uint8_t diffCount = recentCount - 1;
+  double meanSq = sumSq / (double)diffCount;
   int rmssd = (int)sqrt(meanSq);
   if (rmssd < 0) {
     return 0;
@@ -383,8 +390,9 @@ int computeHrvRmssdMs() {
 
 void processHeartSensor(long irValue) {
   if (checkForBeat(irValue)) {
-    long delta = millis() - lastBeat;
-    lastBeat = millis();
+    unsigned long beatTsMs = millis();
+    long delta = beatTsMs - lastBeat;
+    lastBeat = beatTsMs;
 
     beatsPerMinute = 60.0f / ((float)delta / 1000.0f);
 
